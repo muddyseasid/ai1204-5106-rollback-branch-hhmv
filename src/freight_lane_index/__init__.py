@@ -31,6 +31,7 @@ class FreightLanePlatform:
         signing_key: str = "ltl-trunk-dispatch-hmac-key",
     ) -> None:
         self.policy = policy or CorridorIndexPolicy()
+        self.signing_key = signing_key
         self.repo = LaneWalRepository(db_path=db_path)
         self.stream_buf = WaybillStreamBufferService()
         self.version_ring = LaneVersionRingService(
@@ -63,6 +64,7 @@ class FreightLanePlatform:
             index_service=self.dual_index,
             matcher_service=self.route_matcher,
             pruner_service=self.orphan_pruner,
+            receipt_verifier=self.weather_halt.verify_receipt_payload,
         )
 
     def publish_delta_batch(
@@ -75,10 +77,16 @@ class FreightLanePlatform:
         """Validate delta events (M1), publish new WAL generation via CAS (M3), and build segment (M2)."""
         active_gen, baseline_shifts = self.version_ring.get_active_shifts()
         expected = active_gen if expected_generation is None else expected_generation
+        # Ring-wide committed history fences late writes stranded in superseded
+        # generations: replay of an old event id/revision cannot overwrite the
+        # state restored by a rollback just because shift_id is reused.
+        history_shifts = self.version_ring.load_all_committed_shifts()
         ingest_report = self.stream_buf.ingest_delta_stream(
             batch_id=batch_id,
             raw_events=raw_events,
             baseline_shifts=baseline_shifts,
+            history_shifts=history_shifts,
+            fence_generation=active_gen,
         )
         merged_shifts = self.stream_buf.merge_into_snapshot(
             baseline_shifts=baseline_shifts,

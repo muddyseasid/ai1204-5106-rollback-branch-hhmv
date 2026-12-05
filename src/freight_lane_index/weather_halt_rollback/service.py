@@ -6,6 +6,7 @@ from freight_lane_index.core.lane_wal_repo import LaneWalRepository, canonical_s
 from freight_lane_index.corridor_dual_index.service import CorridorDualIndexService
 from freight_lane_index.lane_version_ring.service import LaneVersionRingService
 from freight_lane_index.orphan_route_pruner.service import OrphanRoutePrunerService
+from freight_lane_index.waybill_stream_buf.contracts import ShiftRecord
 from freight_lane_index.weather_halt_rollback.contracts import (
     HaltImpactAssessment,
     HaltRollbackReceipt,
@@ -46,6 +47,69 @@ class WeatherHaltRollbackService:
         )
         return assessment
 
+    def _publish_rollback_branch(
+        self,
+        notice: WeatherClosureNotice,
+        from_generation: int,
+        target_generation: int,
+        affected: list[ShiftRecord],
+        issued_at: str,
+        policy_digest: str,
+    ) -> dict[str, Any]:
+        """Mint a fresh rollback-branch generation from a historical target snapshot.
+
+        The target generation is read only. Its committed shifts and tombstone
+        set are copied into the new generation together with the new weather
+        closure tombstones; the pointer then CAS-switches from
+        ``from_generation`` to the freshly minted branch id. No row belonging to
+        ``target_generation`` (or any other historical generation) is updated.
+        """
+        target_shifts = self._ring.get_shifts_for_generation(target_generation)
+        inherited_tombs = [t.to_dict() for t in self._pruner.get_tombstones(target_generation)]
+        merged_tombs_map: dict[str, dict[str, Any]] = {item["shift_id"]: item for item in inherited_tombs}
+
+        new_tomb_ids: list[str] = []
+        for rec in sorted(affected, key=lambda item: item.shift_id):
+            if rec.shift_id in merged_tombs_map:
+                # Already tombstoned in the restored lineage: keep the inherited
+                # record (copied into the new generation) rather than rewriting it.
+                continue
+            tomb = {
+                "shift_id": rec.shift_id,
+                "corridor_code": rec.corridor_code or notice.corridor_code or "MULTI",
+                "reason": notice.reason,
+                "alert_id": notice.alert_id,
+                "tombstoned_at": issued_at,
+                "compacted": False,
+            }
+            merged_tombs_map[rec.shift_id] = tomb
+            new_tomb_ids.append(rec.shift_id)
+
+        merged_tombs = [merged_tombs_map[key] for key in sorted(merged_tombs_map)]
+        tomb_ids = {item["shift_id"] for item in merged_tombs}
+        # The restored snapshot keeps the target's live shifts minus every
+        # tombstoned closure shift carried into the branch.
+        rollback_shifts = [
+            rec
+            for rec in sorted(target_shifts, key=lambda item: item.shift_id)
+            if rec.shift_id not in tomb_ids
+        ]
+
+        commit = self._ring.publish_with_cas(
+            expected_generation=from_generation,
+            shifts=rollback_shifts,
+            policy_digest=policy_digest,
+            reason=f"weather_halt_full_rollback:{notice.alert_id}:restore={target_generation}",
+            tombstones=merged_tombs,
+        )
+        return {
+            "generation_id": commit.generation_id,
+            "shifts": rollback_shifts,
+            "tomb_dicts": merged_tombs,
+            "new_tomb_ids": sorted(new_tomb_ids),
+            "inherited_tombstone_count": len(inherited_tombs),
+        }
+
     def execute_halt_or_rollback(
         self,
         notice: WeatherClosureNotice,
@@ -79,34 +143,49 @@ class WeatherHaltRollbackService:
             if target_gen is None:
                 candidate = self._ring.find_rollback_candidate(ptr.active_generation)
                 target_gen = candidate.generation_id if candidate is not None else 0
-            if target_gen >= 0 and target_gen != ptr.active_generation:
-                rb = self._ring.rollback_to_generation(
-                    expected_generation=from_gen,
-                    target_generation=target_gen,
-                    reason=f"weather_halt_full_rollback:{notice.alert_id}",
+            target_manifest = (
+                self._repo.get_generation(int(target_gen)) if target_gen is not None else None
+            )
+            # Immutable branch rollback (TRAP-55): restore the historical target
+            # content into a BRAND-NEW generation and carry the closure tombstones
+            # into that new generation. The old generation row, its tombstone
+            # rows and its persisted inverted segment are never UPDATE/REPLACE'd
+            # in place, so the pre-rollback history stays recoverable.
+            if (
+                target_manifest is not None
+                and int(target_gen) >= 1
+                and int(target_gen) != ptr.active_generation
+            ):
+                branch = self._publish_rollback_branch(
+                    notice=notice,
+                    from_generation=from_gen,
+                    target_generation=int(target_gen),
+                    affected=affected,
+                    issued_at=issued_at,
+                    policy_digest=self._index.policy.policy_digest(),
                 )
-                to_gen = rb.to_generation
-                restored_shifts = self._ring.get_shifts_for_generation(to_gen)
-                if cancelled_ids:
-                    tombs = self._pruner.register_tombstones(
-                        generation_id=to_gen,
-                        shift_ids=cancelled_ids,
-                        corridor_code=notice.corridor_code or "MULTI",
-                        reason=notice.reason,
-                        alert_id=notice.alert_id,
-                    )
-                    tombstone_count = len(tombs)
-                tomb_ids = self._pruner.get_tombstoned_shift_ids(to_gen)
+                to_gen = branch["generation_id"]
+                rollback_shifts = branch["shifts"]
+                merged_tombs = branch["tomb_dicts"]
+                tombstone_count = len(merged_tombs)
+                tomb_ids = {item["shift_id"] for item in merged_tombs}
                 seg = self._index.materialize_segment(
                     generation_id=to_gen,
-                    shifts=restored_shifts,
+                    shifts=rollback_shifts,
                     tombstoned_shift_ids=tomb_ids,
                     persist=True,
                 )
                 surviving_count = seg.total_active_shifts
-                details["rollback_target_generation"] = to_gen
+                details["rollback_target_generation"] = int(target_gen)
+                details["rollback_branch_generation"] = to_gen
+                details["rollback_from_generation"] = from_gen
+                details["inherited_tombstone_count"] = branch["inherited_tombstone_count"]
+                details["new_closure_tombstone_ids"] = branch["new_tomb_ids"]
+                details["history_immutable"] = True
                 details["segment_checksum"] = seg.segment_checksum
             else:
+                # No verifiable distinct historical target: degrade to a forward
+                # targeted corridor halt on the active generation.
                 action_mode = "TARGETED_CORRIDOR_HALT"
 
         if action_mode == "TARGETED_CORRIDOR_HALT":
@@ -175,6 +254,18 @@ class WeatherHaltRollbackService:
 
     def verify_receipt(self, receipt: HaltRollbackReceipt) -> bool:
         return verify_halt_receipt_signature(receipt, self._signing_key)
+
+    def verify_receipt_payload(self, payload: dict[str, Any]) -> bool:
+        """Verify a stored receipt payload (as returned by the WAL ledger).
+
+        Returns ``False`` for malformed or forged receipts instead of raising so
+        the audit entry point can quarantine unverifiable receipts.
+        """
+        try:
+            receipt = HaltRollbackReceipt.from_dict(payload)
+            return verify_halt_receipt_signature(receipt, self._signing_key)
+        except (KeyError, TypeError, ValueError):
+            return False
 
     def list_receipts(self, limit: int = 20) -> list[HaltRollbackReceipt]:
         return [HaltRollbackReceipt.from_dict(item) for item in self._repo.list_halt_receipts(limit=limit)]

@@ -110,7 +110,7 @@ class TestWeatherHaltRollback(unittest.TestCase):
         self.assertTrue(self.svc.verify_receipt(receipt))
         self.assertEqual(self.pruner.get_tombstoned_shift_ids(2), {"G1-A", "G1-B"})
 
-    def test_forced_full_generation_rollback_restores_prior_generation(self) -> None:
+    def test_forced_full_generation_rollback_mints_immutable_branch(self) -> None:
         # Publish gen 2 with extra faulty shifts
         extra = self.base_shifts + [_shift("G1-FAULT", "BJS", "HRB", "G1-JINGHA", 600, 1400, tons=8.0)]
         self.ring.publish_with_cas(1, extra, self.policy.policy_digest(), "bad-g2")
@@ -128,12 +128,83 @@ class TestWeatherHaltRollback(unittest.TestCase):
             force_full_rollback=True,
             rollback_target_generation=1,
         )
+
+        # Historical gen-1 tombstone set must be empty and stay untouched.
+        self.assertEqual(self.pruner.get_tombstoned_shift_ids(1), set())
+        gen1_before = self.repo.get_generation(1)
+        self.assertEqual(gen1_before["tombstone_count"], 0)
+
         receipt = self.svc.execute_halt_or_rollback(notice)
         self.assertEqual(receipt.action_mode, "FULL_GENERATION_ROLLBACK")
         self.assertEqual(receipt.from_generation, 2)
-        self.assertEqual(receipt.to_generation, 1)
-        self.assertEqual(self.ring.get_active_pointer().active_generation, 1)
+        # The rollback lands on a freshly minted branch generation, not on gen 1.
+        self.assertEqual(receipt.to_generation, 3)
+        self.assertEqual(receipt.details["rollback_target_generation"], 1)
+        self.assertTrue(receipt.details["history_immutable"])
+        self.assertEqual(self.ring.get_active_pointer().active_generation, 3)
         self.assertTrue(self.svc.verify_receipt(receipt))
+
+        # The old generation and its tombstone ledger are never rewritten in place.
+        gen1_after = self.repo.get_generation(1)
+        self.assertEqual(gen1_after["tombstone_count"], 0)
+        self.assertEqual(gen1_after["segment_checksum"], gen1_before["segment_checksum"])
+        self.assertEqual(self.pruner.get_tombstoned_shift_ids(1), set())
+        self.assertIsNone(self.repo.load_index_segment(1, self.policy.policy_digest()))
+
+        # The branch carries the restored healthy content plus the closure tombs.
+        self.assertEqual(
+            self.pruner.get_tombstoned_shift_ids(3),
+            {"G1-A", "G1-B", "G1-FAULT"},
+        )
+        active_gen, active_shifts = self.ring.get_active_shifts()
+        self.assertEqual(active_gen, 3)
+        self.assertEqual({s.shift_id for s in active_shifts}, {"G2-A", "G42-A"})
+
+    def test_full_rollback_branch_keeps_old_segment_bytes_recoverable(self) -> None:
+        """A persisted old inverted segment must survive a branch rollback unchanged."""
+        self.index.materialize_segment(
+            generation_id=1,
+            shifts=self.base_shifts,
+            tombstoned_shift_ids=set(),
+            persist=True,
+        )
+        # Advance to a faulty generation 2 so the rollback target gen 1 is historical.
+        self.ring.publish_with_cas(
+            1,
+            self.base_shifts + [_shift("G1-FAULT", "BJS", "HRB", "G1-JINGHA", 600, 1400, tons=8.0)],
+            self.policy.policy_digest(),
+            "bad-g2-seg",
+        )
+        seg_before = self.repo.load_index_segment(1, self.policy.policy_digest())
+        self.assertIsNotNone(seg_before)
+        checksum_before = seg_before["segment_checksum"]
+
+        notice = WeatherClosureNotice(
+            alert_id="wx-rb-seg",
+            corridor_code="G1-JINGHA",
+            origin_city="BJS",
+            dest_city="HRB",
+            weather_type="BLIZZARD",
+            severity="RED",
+            issued_by="hq-dispatch",
+            effective_from_min=400,
+            effective_until_min=1900,
+            reason="rollback segment immutability",
+            force_full_rollback=True,
+            rollback_target_generation=1,
+        )
+        receipt = self.svc.execute_halt_or_rollback(notice)
+        self.assertEqual(receipt.action_mode, "FULL_GENERATION_ROLLBACK")
+        self.assertEqual(receipt.from_generation, 2)
+        self.assertEqual(receipt.to_generation, 3)
+
+        seg_after = self.repo.load_index_segment(1, self.policy.policy_digest())
+        self.assertIsNotNone(seg_after)
+        self.assertEqual(seg_after["segment_checksum"], checksum_before)
+        # The new branch owns its own segment row under the new generation id.
+        branch_seg = self.repo.load_index_segment(3, self.policy.policy_digest())
+        self.assertIsNotNone(branch_seg)
+        self.assertNotEqual(branch_seg["segment_checksum"], checksum_before)
 
     def test_tampered_receipt_fails_hmac_verification(self) -> None:
         notice = WeatherClosureNotice(

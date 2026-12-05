@@ -15,3 +15,7 @@ freight-lane-index = "freight_lane_index.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

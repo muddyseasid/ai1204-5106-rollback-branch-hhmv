@@ -400,6 +400,31 @@ class LaneWalRepository:
             ).fetchall()
             return [json.loads(r["payload_json"]) for r in rows]
 
+    def list_all_generation_shift_payloads(self) -> list[dict[str, Any]]:
+        """Return every committed shift payload across the whole generation ring.
+
+        Used to seed cross-generation idempotency/revision watermarks so that a
+        late write stranded in a superseded/rolled-back generation can never be
+        re-applied through the rolled-back pointer merely because it shares the
+        same ``shift_id`` (the stable schedule code) and a high revision.
+        """
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT generation_id, shift_id, payload_json
+                FROM generation_shifts
+                ORDER BY generation_id ASC, shift_id ASC
+                """
+            ).fetchall()
+            return [
+                {
+                    "generation_id": int(r["generation_id"]),
+                    "shift_id": str(r["shift_id"]),
+                    "payload": json.loads(r["payload_json"]),
+                }
+                for r in rows
+            ]
+
     def get_tombstones(self, generation_id: int) -> list[dict[str, Any]]:
         with self.read_connection() as conn:
             rows = conn.execute(

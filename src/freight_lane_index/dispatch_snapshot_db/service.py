@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from freight_lane_index.core.lane_wal_repo import (
     LaneWalRepository,
@@ -35,12 +35,50 @@ class DispatchSnapshotDbService:
         index_service: CorridorDualIndexService,
         matcher_service: RouteMatcherService,
         pruner_service: OrphanRoutePrunerService,
+        receipt_verifier: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self._repo = repo
         self._ring = ring_service
         self._index = index_service
         self._matcher = matcher_service
         self._pruner = pruner_service
+        self._receipt_verifier = receipt_verifier
+
+    def _classify_halt_receipts(
+        self, receipts: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Split stored receipts into signature-verified and forged/invalid sets.
+
+        Receipts whose HMAC-SHA256 verification fails (including forged receipts
+        with a bogus signature) are never trusted for tombstone enrichment and
+        are not embedded in the audit report; they are recorded separately as
+        rejected security events.
+        """
+        verified: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
+        for receipt in receipts:
+            is_valid = True
+            if self._receipt_verifier is not None:
+                try:
+                    is_valid = bool(self._receipt_verifier(receipt))
+                except Exception:  # noqa: BLE001 - any verification failure means untrusted
+                    is_valid = False
+            if is_valid:
+                verified.append(receipt)
+            else:
+                rejected.append(
+                    {
+                        "receipt_id": receipt.get("receipt_id"),
+                        "alert_id": receipt.get("alert_id"),
+                        "corridor_code": receipt.get("corridor_code"),
+                        "action_mode": receipt.get("action_mode"),
+                        "from_generation": receipt.get("from_generation"),
+                        "to_generation": receipt.get("to_generation"),
+                        "signature_hex": str(receipt.get("signature_hex", ""))[:16],
+                        "reason": "HALT_RECEIPT_SIGNATURE_VERIFICATION_FAILED",
+                    }
+                )
+        return verified, rejected
 
     def audit_and_export(
         self,
@@ -51,7 +89,8 @@ class DispatchSnapshotDbService:
         """Audit the active generation for conservation and zero ghosts, then atomically export JSON."""
         active_gen, wal_shifts = self._ring.get_active_shifts()
         tomb_ids = self._pruner.get_tombstoned_shift_ids(active_gen)
-        receipts = self._repo.list_halt_receipts(limit=50)
+        stored_receipts = self._repo.list_halt_receipts(limit=50)
+        receipts, rejected_receipts = self._classify_halt_receipts(stored_receipts)
         for rcpt in receipts:
             if int(rcpt.get("to_generation", -1)) == active_gen:
                 tomb_ids.update(rcpt.get("cancelled_shift_ids", []))
@@ -104,6 +143,9 @@ class DispatchSnapshotDbService:
             "active_shifts": [rec.to_dict() for rec in wal_shifts if rec.shift_id not in tomb_ids],
             "tombstoned_shift_ids": sorted(tomb_ids),
             "halt_receipts": receipts,
+            "verified_halt_receipt_count": len(receipts),
+            "rejected_halt_receipt_count": len(rejected_receipts),
+            "rejected_halt_receipts": rejected_receipts,
             "conservation": conservation.to_dict(),
             "ghost_audit": ghost_audit.to_dict(),
         }
@@ -129,6 +171,9 @@ class DispatchSnapshotDbService:
             manifest_sha256=manifest_sha,
             created_at=created_at,
             halt_receipt_ids=receipt_ids,
+            verified_halt_receipt_count=len(receipts),
+            rejected_halt_receipt_count=len(rejected_receipts),
+            rejected_halt_receipts=rejected_receipts,
         )
         self._repo.save_audit_snapshot(record.to_dict())
         return record

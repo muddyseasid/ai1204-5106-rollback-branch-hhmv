@@ -76,6 +76,9 @@ class AuditSnapshotRecord:
     manifest_sha256: str
     created_at: str
     halt_receipt_ids: list[str] = field(default_factory=list)
+    verified_halt_receipt_count: int = 0
+    rejected_halt_receipt_count: int = 0
+    rejected_halt_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,4 +94,7 @@ class AuditSnapshotRecord:
             "manifest_sha256": self.manifest_sha256,
             "created_at": self.created_at,
             "halt_receipt_ids": list(self.halt_receipt_ids),
+            "verified_halt_receipt_count": self.verified_halt_receipt_count,
+            "rejected_halt_receipt_count": self.rejected_halt_receipt_count,
+            "rejected_halt_receipts": [dict(item) for item in self.rejected_halt_receipts],
         }

@@ -31,6 +31,10 @@ class LaneVersionRingService:
     def get_shifts_for_generation(self, generation_id: int) -> list[ShiftRecord]:
         return self._ledger.load_generation_shifts(generation_id)
 
+    def load_all_committed_shifts(self) -> list[ShiftRecord]:
+        """Return all shift snapshots committed across the generation ring."""
+        return self._ledger.load_all_committed_shifts()
+
     def stage_new_generation(
         self,
         parent_generation: int,

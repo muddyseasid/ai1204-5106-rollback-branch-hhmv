@@ -171,11 +171,100 @@ def run_degraded_scenario(policy_path: str | None = None) -> dict[str, Any]:
             "force_full_rollback": True,
             "rollback_target_generation": gen1["commit"]["generation_id"],
         })
+
+        gen1_id = gen1["commit"]["generation_id"]
+        gen2_id = gen2["commit"]["generation_id"]
+        policy_digest = policy.policy_digest()
+
+        def _generation_markers(gen_id: int) -> dict[str, Any]:
+            manifest = platform.repo.get_generation(gen_id)
+            seg_row = platform.repo.load_index_segment(gen_id, policy_digest)
+            tombs = platform.repo.get_tombstones(gen_id)
+            return {
+                "status": manifest["status"] if manifest else None,
+                "shift_count": int(manifest["shift_count"]) if manifest else None,
+                "tombstone_count": int(manifest["tombstone_count"]) if manifest else None,
+                "generation_checksum": manifest["segment_checksum"] if manifest else None,
+                "segment_checksum": seg_row["segment_checksum"] if seg_row else None,
+                "tombstone_rows": sorted((str(t["shift_id"]), str(t["alert_id"])) for t in tombs),
+            }
+
+        gen1_markers_before = _generation_markers(gen1_id)
+
         rollback_out = platform.halt_corridor(forced_notice)
+        rollback_receipt = rollback_out["receipt"]
+        branch_gen = int(rollback_receipt["to_generation"])
+        gen1_markers_after = _generation_markers(gen1_id)
+        history_immutable = gen1_markers_before == gen1_markers_after
+
+        # Inject a forged halt receipt with a failing HMAC; the audit entry must
+        # verify signatures and keep it out of the audit record/export.
+        forged_receipt_id = "rcpt-forged-degraded-0001"
+        forged_receipt = {
+            "receipt_id": forged_receipt_id,
+            "alert_id": "wx-forged-degraded",
+            "corridor_code": "G99-FORGE",
+            "weather_type": "FAKE_WEATHER",
+            "severity": "RED",
+            "action_mode": "FULL_GENERATION_ROLLBACK",
+            "from_generation": gen2_id,
+            "to_generation": branch_gen,
+            "cancelled_shift_ids": ["SHG-BJS-0800-A1"],
+            "surviving_shift_count": 0,
+            "cancelled_tons": 1.0,
+            "cancelled_cbm": 1.0,
+            "tombstone_count": 1,
+            "reason": "forged degraded receipt",
+            "issued_at": "2026-12-05T23:59:59+00:00",
+            "signature_hex": "0" * 64,
+            "details": {},
+        }
+        platform.repo.save_halt_receipt(forged_receipt)
+
+        audit_export = tmp_root / "dispatch_snapshot_degraded.json"
         audit_record = platform.run_audit(
-            export_path=tmp_root / "dispatch_snapshot_degraded.json",
+            export_path=audit_export,
             extra_probe_pairs=[("BJS", "HRB")],
         )
+        exported_audit = json.loads(audit_export.read_text(encoding="utf-8"))
+        forged_excluded = (
+            forged_receipt_id not in audit_record.halt_receipt_ids
+            and all(r.get("receipt_id") != forged_receipt_id for r in exported_audit.get("halt_receipts", []))
+            and any(
+                r.get("receipt_id") == forged_receipt_id
+                and r.get("reason") == "HALT_RECEIPT_SIGNATURE_VERIFICATION_FAILED"
+                for r in exported_audit.get("rejected_halt_receipts", [])
+            )
+        )
+
+        # Simulate a fresh writer process (new platform/engine over the same WAL
+        # DB) delivering a stranded old-generation event after the pointer moved.
+        late_platform = FreightLanePlatform(db_path=tmp_root / "degraded.db", policy=policy)
+        late_event = dict(degraded_data["events"][0])  # deg-001: A1 rev=3 / 8.0t committed in gen2
+        late_event["event_id"] = "late-stranded-old-gen-degraded"
+        late_publish = late_platform.publish_delta_batch(
+            batch_id="late-stranded-old-gen-batch",
+            raw_events=[late_event],
+        )
+        late_blocked = (
+            late_publish["ingest"]["accepted_count"] == 0
+            and late_publish["ingest"]["stale_revision_count"] >= 1
+        )
+        _, late_active_shifts = late_platform.version_ring.get_active_shifts()
+        late_a1 = next(s for s in late_active_shifts if s.shift_id == "SHG-BJS-0800-A1")
+        late_state_preserved = (
+            late_a1.revision_seq == 1 and round(float(late_a1.remaining_tons), 4) == 11.5
+        )
+
+        stale_fence_conflict_detected = False
+        try:
+            late_platform.publish_delta_batch(
+                batch_id="late-cas-fence-probe",
+                raw_events=[dict(degraded_data["events"][8])],  # deg-008 WUH-CTU-C1 rev=2
+                expected_generation=rollback_receipt["from_generation"],
+            )
+        except GenerationConflictError:
+            stale_fence_conflict_detected = True
 
         return {
             "scenario": "degraded",
@@ -204,10 +293,24 @@ def run_degraded_scenario(policy_path: str | None = None) -> dict[str, Any]:
                 "to_generation": rollback_out["receipt"]["to_generation"],
                 "signature_valid": rollback_out["signature_valid"],
             },
+            "rollback_hardening": {
+                "branch_generation": branch_gen,
+                "restored_target_generation": rollback_receipt["details"].get("rollback_target_generation"),
+                "historical_generation_immutable": history_immutable,
+                "gen1_tombstones_untouched": gen1_markers_after["tombstone_rows"] == [],
+                "late_old_generation_write_blocked": late_blocked,
+                "late_write_state_preserved": late_state_preserved,
+                "stale_expected_generation_conflict": stale_fence_conflict_detected,
+                "forged_receipt_excluded_from_audit": forged_excluded,
+                "audit_verified_receipt_count": audit_record.verified_halt_receipt_count,
+                "audit_rejected_receipt_count": audit_record.rejected_halt_receipt_count,
+            },
             "audit": {
                 "generation_id": audit_record.generation_id,
                 "conservation_ok": audit_record.conservation_ok,
                 "ghost_count": audit_record.ghost_count,
+                "verified_halt_receipt_count": audit_record.verified_halt_receipt_count,
+                "rejected_halt_receipt_count": audit_record.rejected_halt_receipt_count,
             },
         }
 
@@ -257,26 +360,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "demo":
-        result = run_demo_scenario(policy_path=args.policy)
-    elif args.command == "degraded":
-        result = run_degraded_scenario(policy_path=args.policy)
-    elif args.command == "publish":
+        return run_demo_scenario(policy_path=args.policy)
+    if args.command == "degraded":
+        return run_degraded_scenario(policy_path=args.policy)
+    if args.command == "publish":
         policy = _load_policy(args.policy)
         platform = FreightLanePlatform(db_path=args.db, policy=policy)
         payload = _load_json_file(Path(args.input))
         events = payload["events"] if isinstance(payload, dict) and "events" in payload else payload
         batch_id = args.batch_id or (payload.get("batch_id", "cli-batch") if isinstance(payload, dict) else "cli-batch")
-        result = platform.publish_delta_batch(
+        return platform.publish_delta_batch(
             batch_id=batch_id,
             raw_events=events,
             expected_generation=args.expected_gen,
         )
-    elif args.command == "halt-corridor":
+    if args.command == "halt-corridor":
         policy = _load_policy(args.policy)
         platform = FreightLanePlatform(db_path=args.db, policy=policy)
         if args.notice:
@@ -299,33 +399,58 @@ def main(argv: list[str] | None = None) -> int:
                 force_full_rollback=args.force_rollback,
                 rollback_target_generation=args.target_gen,
             )
-        result = platform.halt_corridor(notice)
-    elif args.command == "match":
+        return platform.halt_corridor(notice)
+    if args.command == "match":
         policy = _load_policy(args.policy)
         platform = FreightLanePlatform(db_path=args.db, policy=policy)
         if args.batch_file:
             raw_q = _load_json_file(Path(args.batch_file))
             q_list = [RouteQuery.from_dict(item) for item in raw_q.get("queries", [])]
-            result = platform.route_matcher.match_batch(q_list).to_dict()
-        else:
-            query = RouteQuery(
-                query_id="cli-match",
-                origin_city=args.origin.upper(),
-                dest_city=args.dest.upper(),
-                cargo_tons=args.tons,
-                cargo_cbm=args.cbm,
-                preferred_tier=args.tier,
-                top_k=args.top_k,
-            )
-            result = platform.route_matcher.match_single(query).to_dict()
-    elif args.command == "audit":
+            return platform.route_matcher.match_batch(q_list).to_dict()
+        query = RouteQuery(
+            query_id="cli-match",
+            origin_city=args.origin.upper(),
+            dest_city=args.dest.upper(),
+            cargo_tons=args.tons,
+            cargo_cbm=args.cbm,
+            preferred_tier=args.tier,
+            top_k=args.top_k,
+        )
+        return platform.route_matcher.match_single(query).to_dict()
+    if args.command == "audit":
         policy = _load_policy(args.policy)
         platform = FreightLanePlatform(db_path=args.db, policy=policy)
         record = platform.run_audit(export_path=args.export)
-        result = record.to_dict()
-    else:
-        parser.error(f"Unknown command: {args.command}")
-        return 2
+        return record.to_dict()
+    parser = build_parser()
+    parser.error(f"Unknown command: {args.command}")
+    return {}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        result = _dispatch(args)
+    except GenerationConflictError as exc:
+        # Stale generation fence (TRAP-26/55): the write/rollback was rejected
+        # without touching the active pointer; surface a machine-readable error.
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "generation_cas_conflict",
+                    "message": str(exc),
+                    "expected_generation": exc.expected_generation,
+                    "actual_generation": exc.actual_generation,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 1
 
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 0

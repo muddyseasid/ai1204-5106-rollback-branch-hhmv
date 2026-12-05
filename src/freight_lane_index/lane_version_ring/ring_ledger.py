@@ -34,6 +34,13 @@ class GenerationRingLedger:
         raw_rows = self._repo.get_generation_shifts(generation_id)
         return [ShiftRecord.from_dict(item) for item in raw_rows]
 
+    def load_all_committed_shifts(self) -> list[ShiftRecord]:
+        """Load canonical ShiftRecords persisted in every immutable generation."""
+        return [
+            ShiftRecord.from_dict(item["payload"])
+            for item in self._repo.list_all_generation_shift_payloads()
+        ]
+
     def load_active_shifts(self) -> tuple[int, list[ShiftRecord]]:
         ptr = self.current_pointer()
         return ptr.active_generation, self.load_generation_shifts(ptr.active_generation)

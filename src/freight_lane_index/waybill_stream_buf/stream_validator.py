@@ -230,13 +230,51 @@ class StreamValidationEngine:
             if rec.revision_seq > prev:
                 self._high_water_revisions[rec.shift_id] = rec.revision_seq
 
+    def seed_committed_history(self, records: list[ShiftRecord]) -> None:
+        """Seed idempotency keys and revision watermarks from every committed generation.
+
+        Unlike :meth:`seed_existing_shifts` (active snapshot only), this makes a
+        fresh writer process aware of events/revisions that were already committed
+        in superseded generations. After a pointer rollback a late old-generation
+        event that reuses the same stable ``shift_id`` (and an already-seen event
+        id or revision) is therefore quarantined instead of overwriting the
+        restored current state.
+        """
+        for rec in records:
+            if rec.source_event_id:
+                self._seen_event_ids.add(rec.source_event_id)
+            prev = self._high_water_revisions.get(rec.shift_id, 0)
+            if rec.revision_seq > prev:
+                self._high_water_revisions[rec.shift_id] = rec.revision_seq
+
+    @staticmethod
+    def _event_generation_marker(raw: dict[str, Any]) -> int | None:
+        """Extract an optional producer generation fence from a raw event payload."""
+        for key in ("generation_id", "fence_generation", "source_generation", "base_generation"):
+            if key not in raw or raw[key] is None:
+                continue
+            value = raw[key]
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                return value
+            if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+                return int(value.strip())
+            if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+                return int(value)
+        return None
+
     def process_batch(
         self,
         batch_id: str,
         raw_events: list[dict[str, Any]],
         baseline_shifts: list[ShiftRecord] | None = None,
+        history_shifts: list[ShiftRecord] | None = None,
+        fence_generation: int | None = None,
     ) -> BatchIngestReport:
         """Sanitize, deduplicate, watermark-filter, and check bay half-open overlaps."""
+        if history_shifts:
+            self.seed_committed_history(history_shifts)
         if baseline_shifts:
             self.seed_existing_shifts(baseline_shifts)
 
@@ -265,6 +303,28 @@ class StreamValidationEngine:
                 continue
 
             event_id = str(raw.get("event_id", "")).strip()
+            shift_id = str(raw.get("shift_id", "")).strip()
+
+            # Generation fence (TRAP-55): an event explicitly tagged with a
+            # superseded/old generation must never be applied to the active
+            # pointer after a rollback, even when it reuses the same shift code.
+            marker_gen = self._event_generation_marker(raw)
+            if fence_generation is not None and marker_gen is not None and marker_gen != int(fence_generation):
+                rejected.append(
+                    RejectedShiftEvent(
+                        event_id=event_id or "missing-event-id",
+                        shift_id=shift_id or "missing-shift-id",
+                        reason_code="STALE_GENERATION_FENCE",
+                        detail=(
+                            f"Event fenced to generation {marker_gen} but active "
+                            f"generation is {int(fence_generation)}; late old-generation "
+                            f"write is quarantined and must not take effect"
+                        ),
+                    )
+                )
+                stale_ids.append(event_id or shift_id or "unknown")
+                continue
+
             if event_id and event_id in self._seen_event_ids:
                 dup_ids.append(event_id)
                 rejected.append(

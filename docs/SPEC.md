@@ -50,11 +50,11 @@
 ### 3.1 CLI 子命令 (`python3 -m freight_lane_index.cli`)
 
 - `demo`：在临时 WAL 数据库中执行完整正常发布、单条/拼批不变检索、暴雪走廊停运、墓碑压缩与零僵尸快照审计并输出 JSON
-- `degraded`：执行脏流隔离、CAS 冲突检测、极端 Logit 稳定校准、空命中安全返回与强制整代回退并输出 JSON
-- `publish --db <path> --input <json> [--expected-gen <int>]`：增量发布班次流并物化双模段
-- `halt-corridor --db <path> (--notice <json> | --corridor <code> ...)`：执行紧急停运撤单或整代回退
+- `degraded`：执行脏流隔离、CAS 冲突检测、极端 Logit 稳定校准、空命中安全返回与强制整代回退并输出 JSON；`rollback_hardening` 块给出不可变分支回滚、迟到旧世代写入拦截与伪造回执被审计排除的验收布尔位
+- `publish --db <path> --input <json> [--expected-gen <int>]`：增量发布班次流并物化双模段；`--expected-gen` 陈旧时 CLI 输出 `generation_cas_conflict` JSON 并以退出码 1 拒绝
+- `halt-corridor --db <path> (--notice <json> | --corridor <code> ...)`：执行紧急停运撤单或整代回退；整代回退另起不可变分支世代，回执 `to_generation` 为新分支 id，`details.rollback_target_generation` 保留所恢复的旧代号
 - `match --db <path> (--origin <c> --dest <c> | --batch-file <json>)`：查询活跃世代可用干线班次
-- `audit --db <path> [--export <json_path>]`：执行守恒核验、零僵尸探针及原子快照导出
+- `audit --db <path> [--export <json_path>]`：执行守恒核验、零僵尸探针及原子快照导出；逐张验签停运回执，输出 `verified_halt_receipt_count` / `rejected_halt_receipt_count` / `rejected_halt_receipts`，伪造回执不进入 `halt_receipt_ids` 与导出的 `halt_receipts`
 
 ### 3.2 HTTP API (`python3 -m freight_lane_index.server`)
 
@@ -76,3 +76,5 @@
 3. **单条与拼批逐位一致**：同一活跃世代下 `match_single(q)` 与 `match_batch([..., q, ...])` 对应结果逐字段相等。
 4. **数值稳定与空命中安全**：任意有限 Logit 校准概率和恒为 1.0；空候选集不抛异常。
 5. **零僵尸班次与容量守恒**：停运或回退完成后，活跃世代 WAL 班次集合、OD 倒排集合、向量集合及剩余吨位/方量总和严格一致，且已停运班次在实时检索中的命中数恒为 0。
+6. **回滚历史不可变与世代写入栅栏（TRAP-55）**：天气整代回滚不得原地 UPDATE/REPLACE 任何历史 `generations`、`generation_shifts`、`shift_tombstones` 或 `index_segments` 行；必须从目标历史代只读复制内容并另起一个新的回滚分支世代（新 `generation_id`、新墓碑集、新倒排段），再经 `expected_generation` CAS 切换指针。指针回退/分支切换后，早先滞留的旧世代写入不得生效：陈旧 `expected_generation` 由 CAS 拒绝；已在任一历史代提交的 `event_id`/`(shift_id, revision_seq)` 经跨环水位去重隔离；携带旧 `generation_id` 围栏的事件以 `STALE_GENERATION_FENCE` 隔离。
+7. **停运回执验签后才入审计（TRAP-56）**：审计入口对 `halt_receipts` 中每张回执执行 HMAC-SHA256 验签；验签失败的伪造回执不得进入 `audit_snapshots.report_json.halt_receipts`、`halt_receipt_ids` 或原子导出快照，只能进入 `rejected_halt_receipts` 安全事件清单，且不得参与活跃代墓碑补全。

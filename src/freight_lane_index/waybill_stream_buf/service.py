@@ -25,12 +25,16 @@ class WaybillStreamBufferService:
         batch_id: str,
         raw_events: list[dict[str, Any]],
         baseline_shifts: list[ShiftRecord] | None = None,
+        history_shifts: list[ShiftRecord] | None = None,
+        fence_generation: int | None = None,
     ) -> BatchIngestReport:
         """Validate a batch of shift capacity change events against baseline schedules."""
         return self._engine.process_batch(
             batch_id=batch_id,
             raw_events=raw_events,
             baseline_shifts=baseline_shifts,
+            history_shifts=history_shifts,
+            fence_generation=fence_generation,
         )
 
     def merge_into_snapshot(
