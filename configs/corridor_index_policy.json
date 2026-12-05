@@ -1,0 +1,25 @@
+{
+  "policy_version": "2026.12-v1",
+  "channel_weights": {
+    "corridor_lexical": 0.42,
+    "timeliness_vector": 0.36,
+    "sla_reliability": 0.22
+  },
+  "vector_scales": {
+    "transit_speed_norm": 1.0,
+    "weight_slack_norm": 1.2,
+    "volume_slack_norm": 1.1,
+    "on_time_rate_norm": 1.35,
+    "special_cargo_norm": 0.9,
+    "rate_competitiveness_norm": 1.05
+  },
+  "softmax_temperature": 0.85,
+  "hub_relay_penalty": 0.14,
+  "max_ring_generations": 16,
+  "compaction_dead_ratio": 0.25,
+  "full_rollback_affected_ratio": 0.65,
+  "min_depart_lead_minutes": 15,
+  "vector_bucket_bits": 4,
+  "max_transit_hours_cap": 72.0,
+  "reference_rate_per_ton": 420.0
+}

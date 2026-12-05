@@ -1,0 +1,17 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freight-lane-index"
+version = "1.0.0"
+description = "LTL trunk-line shift incremental dual-mode index publishing and extreme-weather halt rollback engine."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+freight-lane-index = "freight_lane_index.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

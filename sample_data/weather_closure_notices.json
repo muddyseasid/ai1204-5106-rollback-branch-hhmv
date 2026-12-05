@@ -1,0 +1,28 @@
+{
+  "notices": [
+    {
+      "alert_id": "wx-20261204-g1-blizzard",
+      "corridor_code": "G1-JINGHA",
+      "origin_city": "BJS",
+      "dest_city": "HRB",
+      "weather_type": "BLIZZARD_HIGHWAY_CLOSURE",
+      "severity": "RED",
+      "issued_by": "northeast-highway-control",
+      "effective_from_min": 420,
+      "effective_until_min": 1920,
+      "reason": "G1 Jingha expressway Shenyang-Harbin section closed due to blizzard icing"
+    },
+    {
+      "alert_id": "wx-20261204-g30-fog",
+      "corridor_code": "G30-LIANHUO",
+      "origin_city": "ZGO",
+      "dest_city": "XIY",
+      "weather_type": "DENSE_FOG_CONTROL",
+      "severity": "ORANGE",
+      "issued_by": "central-highway-control",
+      "effective_from_min": 540,
+      "effective_until_min": 1140,
+      "reason": "G30 Sanmenxia tunnel visibility below 50m"
+    }
+  ]
+}

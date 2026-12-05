@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.git/
+.gitignore
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+exports/
+tmp/

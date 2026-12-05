@@ -1,0 +1,56 @@
+{
+  "queries": [
+    {
+      "query_id": "qry-shg-bjs-std",
+      "origin_city": "SHG",
+      "dest_city": "BJS",
+      "cargo_tons": 4.5,
+      "cargo_cbm": 14.0,
+      "earliest_depart_min": 420,
+      "latest_arrive_min": 1600,
+      "require_cold_chain": false,
+      "require_hazmat": false,
+      "preferred_tier": "express_trunk",
+      "top_k": 5
+    },
+    {
+      "query_id": "qry-bjs-hrb-storm",
+      "origin_city": "BJS",
+      "dest_city": "HRB",
+      "cargo_tons": 3.0,
+      "cargo_cbm": 10.0,
+      "earliest_depart_min": 400,
+      "latest_arrive_min": 1800,
+      "require_cold_chain": false,
+      "require_hazmat": false,
+      "preferred_tier": "trunk_direct",
+      "top_k": 5
+    },
+    {
+      "query_id": "qry-wuh-ctu-cold",
+      "origin_city": "WUH",
+      "dest_city": "CTU",
+      "cargo_tons": 5.0,
+      "cargo_cbm": 16.0,
+      "earliest_depart_min": 480,
+      "latest_arrive_min": 1600,
+      "require_cold_chain": true,
+      "require_hazmat": false,
+      "preferred_tier": "express_trunk",
+      "top_k": 3
+    },
+    {
+      "query_id": "qry-unserved-pair",
+      "origin_city": "URC",
+      "dest_city": "HAK",
+      "cargo_tons": 2.0,
+      "cargo_cbm": 6.0,
+      "earliest_depart_min": 400,
+      "latest_arrive_min": 2000,
+      "require_cold_chain": false,
+      "require_hazmat": false,
+      "preferred_tier": "trunk_direct",
+      "top_k": 5
+    }
+  ]
+}
